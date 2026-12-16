@@ -151,7 +151,7 @@ class PortfolioTests(unittest.TestCase):
 
     def test_unbound_or_ambiguous_rows_and_missing_current(self):
         for sql in [
-            "UPDATE portfolio_items SET account = '', name = 'WS-TFSA-CASH' WHERE id = 'cash'",
+            "UPDATE portfolio_items SET account = '', name = 'Cash' WHERE id = 'cash'",
             "UPDATE portfolio_items SET account = '' WHERE id = 'vfv'",
             "UPDATE portfolio_items SET account = 'WS-TFSA' WHERE id = 'other'",
             "UPDATE portfolio_items SET account = 'WS-TFSA' WHERE id = 'other-cash'",
@@ -169,6 +169,82 @@ class PortfolioTests(unittest.TestCase):
                     self.conn.execute("UPDATE portfolio_items SET account = 'WS-TFSA' WHERE id IN ('cash', 'vfv')")
                     self.conn.execute("UPDATE portfolio_items SET account = 'IBKR' WHERE id LIKE 'other%'")
                     self.conn.execute("UPDATE portfolio_items SET item_type = 'ETF' WHERE id = 'vfv'")
+
+    def use_asset_names(self, account="WS-TFSA", other="WS-RRSP"):
+        with self.conn:
+            self.conn.executemany("UPDATE portfolio_items SET account = '', name = ? WHERE id = ?", [
+                (f"{account}-VFV", "vfv"), (f"{account}-CASH", "cash"),
+                (f"{other}-VFV", "other"), (f"{other}-CASH", "other-cash"),
+                ("WS-CASH", "usd"),
+            ])
+        del self.order["account_id"]
+
+    def test_full_asset_name_selects_exact_account_and_cash(self):
+        self.use_asset_names()
+        before = self.dump()
+        with self.assertRaisesRegex(ValueError, "exactly one CURRENT holding"):
+            self.book()
+        preview = self.book(symbol="ws-tfsa-vfv", dry_run=True)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(preview["cash_name"], "WS-TFSA-CASH")
+        self.assertEqual(preview["fill"]["symbol"], "VFV.TO")
+        self.assertEqual(preview["fill"]["account_id"], "WS-TFSA")
+        posted = self.book(symbol="WS-TFSA-VFV")
+        self.assertTrue(self.book(symbol="WS-TFSA-VFV")["replayed"])
+        self.assertEqual(posted["after"], preview["after"])
+        self.assertEqual(posted["after"]["total_cost"], "1601")
+        holding, cash, usd, other, other_cash = self.state()["snapshots"][0]["items"]
+        self.assertEqual((holding["shares"], cash["amount"]), (14, 1599))
+        self.assertEqual((other["shares"], other_cash["amount"], usd["amount"]), (2, 300, 700))
+        self.assertEqual((holding["account"], cash["account"]), ("", ""))
+        self.assertEqual((holding["name"], cash["name"]), ("WS-TFSA-VFV", "WS-TFSA-CASH"))
+        self.assertEqual(self.book(side="SELL", account_id="WS-TFSA", expected_revision="r2",
+                                   idempotency_key="sale")["after"]["shares"], "10")
+
+    def test_two_part_names_and_unique_broker_match(self):
+        self.use_asset_names("WS", "IBKR")
+        result = self.book(symbol="WS-VFV")
+        self.assertEqual(result["cash_name"], "WS-CASH")
+        result = self.book(source="ibkr", expected_revision="r2", quantity=1,
+                           net_amount=100, idempotency_key="ibkr")
+        self.assertEqual((result["holding_name"], result["cash_name"]), ("IBKR-VFV", "IBKR-CASH"))
+        self.assertEqual(result["after"]["cash_balance"], "200")
+
+    def test_named_accounts_reject_conflicts_and_missing_currency(self):
+        self.use_asset_names()
+        with self.conn:
+            self.conn.execute("UPDATE portfolio_items SET currency='USD' WHERE id='cash'")
+        before = self.dump()
+        for changes in [
+            {"symbol": "WS-TFSA-VFV"}, {"symbol": "WS-TFSA-VFV", "account_id": "WS-RRSP"},
+            {"symbol": "WS-RRSP-VFV", "source": "ibkr"}, {"symbol": "WS-RRSP-VFV", "currency": "USD"},
+            {"symbol": "VFV.TO"},
+        ]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.book(**changes)
+        self.assertEqual(before, self.dump())
+        with self.conn:
+            self.conn.execute("UPDATE portfolio_items SET account='WS-TFSA' WHERE id='other'")
+        self.assertIsNone(self.state()["snapshots"][0]["items"][3]["account_id"])
+        with self.assertRaisesRegex(ValueError, "conflicting account"):
+            self.book(symbol="WS-RRSP-VFV")
+
+    def test_rename_rederives_account_and_keeps_hyphenated_symbol(self):
+        self.use_asset_names()
+        state = self.state()
+        holding, cash = state["snapshots"][0]["items"][:2]
+        holding.update(name="ACCT-KILO-B", symbol="KILO-B.TO")
+        cash["name"] = "ACCT-CASH"
+        db.save_portfolio_state(self.conn, state)
+        saved = self.state()["snapshots"][0]["items"][0]
+        self.assertEqual((saved["account_id"], saved["account"]), ("ACCT", ""))
+        result = self.book(symbol="ACCT-KILO-B", expected_revision="r2")
+        self.assertEqual(result["cash_name"], "ACCT-CASH")
+        for name in ("KILO-B", "ACCT--KILO-B", "Stock", "WS TFSA KILO"):
+            with self.subTest(name=name):
+                self.assertIsNone(db.portfolio_name_parts({
+                    "name": name, "item_type": "ETF", "symbol": "KILO-B.TO",
+                }))
 
     def test_rollback_on_audit_failure(self):
         self.conn.execute("""CREATE TRIGGER reject_receipt BEFORE INSERT ON portfolio_trades
@@ -220,11 +296,12 @@ class PortfolioTests(unittest.TestCase):
             db.init_db(conn)
             state = db.load_portfolio_state(conn)
             item = state["snapshots"][0]["items"][0]
-            self.assertIsNone(item["account_id"])
+            self.assertEqual(item["account_id"], "WS-TFSA")
+            self.assertEqual(item["account"], "")
             self.assertEqual(item["totalCost"], "15")
             self.assertEqual(item["holding_id"], "legacy")
-            item["account"] = "WS-TFSA"
             db.save_portfolio_state(conn, state)
+            self.assertEqual(conn.execute("SELECT account FROM portfolio_items").fetchone()[0], "")
             db.init_db(conn)
             saved = db.load_portfolio_state(conn)
             self.assertEqual(saved["revision"], "r1")

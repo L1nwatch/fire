@@ -672,7 +672,7 @@ function positionSymbol(item: InvestmentItem) {
 function positionName(item: InvestmentItem) {
   const symbol = positionSymbol(item)
   const label = item.name && item.name.trim().toUpperCase() !== symbol.toUpperCase() ? item.name : item.type
-  return [label, item.account || 'Account unassigned'].filter(Boolean).join(' · ')
+  return [label, item.account].filter(Boolean).join(' · ') || 'Investment position'
 }
 
 function positionMonogram(item: InvestmentItem) {
@@ -918,9 +918,9 @@ function escapeHtml(value: string) {
         <div class="investment-editor-fields">
           <label class="investment-editor-wide">
             <span>Asset</span>
-            <el-input v-model="editorDraft.name" aria-label="Asset" placeholder="AAPL, BTC, Cash, SPY..." />
+            <el-input v-model="editorDraft.name" aria-label="Asset" placeholder="WS-TFSA-VFV, WS-TFSA-CASH, IBKR-AAPL..." />
           </label>
-          <label>
+          <label v-if="portfolio.items.some(item => item.id === editingItemId && item.account)">
             <span>Account ID</span>
             <el-input v-model="editorDraft.account" aria-label="Account ID" placeholder="e.g. WS-TFSA" :maxlength="200" />
           </label>

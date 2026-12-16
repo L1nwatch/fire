@@ -38,15 +38,16 @@ Run the backend regression tests from `vendor/fire` with `../../.venv/bin/python
 
 ## Current portfolio and completed fills
 
-The Investment page edits the snapshot whose date is `CURRENT`. Set **Account ID** on
-both the security and its cash row. Use a unique, stable account key such as `WS-TFSA`
-and enter the actual ticker in **Symbol**. Each account needs exactly one Cash position
-per settlement currency. Blank account fields remain unassigned, including legacy rows
-whose names mention a broker.
+The Investment page edits the snapshot whose date is `CURRENT`. Keep the existing
+asset name and ticker. Both `WS-VFV` with `WS-CASH` and `WS-TFSA-VFV` with
+`WS-TFSA-CASH` work without any account field. The matching prefix identifies
+the account and each currency requires its own Cash row. The editor preserves
+explicit accounts on older rows. Fire resolves names at read time and leaves the
+stored `account` field unchanged. Ambiguous or conflicting matches cannot be booked.
 
 `GET /api/portfolio` returns `revision` and `snapshots`. The original numeric fields
 remain available. Each item also includes `holding_id` (the persisted `id`), `account_id`
-(the trimmed, case-sensitive account key or null), and decimal strings `sharesExact`,
+(the name prefix, saved account or null), and decimal strings `sharesExact`,
 `totalCost` and `amountExact`. The UI uses the stored cost for returns. Only edits to
 quantity or unit cost reset a security's cost basis. A dated snapshot copy receives
 new row IDs.
