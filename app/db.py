@@ -850,11 +850,8 @@ def portfolio_values(row: sqlite3.Row) -> tuple[Decimal, Decimal, Decimal]:
 
 def _portfolio_fields(row: sqlite3.Row) -> dict[str, Any]:
     shares, total, amount = portfolio_values(row)
-    account = (row["account"] or "").strip()
     return {
         "holding_id": row["id"],
-        "account": account,
-        "account_id": account or None,
         "sharesExact": decimal_text(shares),
         "totalCost": decimal_text(total),
         "amountExact": decimal_text(amount),
@@ -1068,10 +1065,8 @@ def _insert_snapshots(
             amount = normalize_investment_amount(item_category, amount)
             account = item.get("account", "")
             if previous is not None:
-                account = item.get("account", item.get("account_id")) or ""
                 if not isinstance(account, str):
-                    raise ValueError("Account ID must be text")
-                account = account.strip()
+                    raise ValueError("Account must be text")
                 if not all(math.isfinite(n) for n in (shares, unit_price, input_cost_basis, amount)):
                     raise ValueError("Portfolio numbers must be finite")
             if previous is not None and item_type == "Cash":

@@ -46,10 +46,9 @@ any format. No separate account setup or renaming is required. Existing explicit
 account values are preserved and must agree between the two rows.
 
 `GET /api/portfolio` returns `revision` and `snapshots`. The original numeric fields
-remain available. Each item also includes `holding_id` (the persisted `id`), `account_id`
-(the saved account or null), and decimal strings `sharesExact`,
-`totalCost` and `amountExact`. The UI uses the stored cost for returns. Only edits to
-quantity or unit cost reset a security's cost basis. A dated snapshot copy receives
+remain available. Each item also includes `holding_id` (the persisted `id`) and decimal
+strings `sharesExact`, `totalCost` and `amountExact`. The UI uses the stored cost for
+returns. Only edits to quantity or unit cost reset a security's cost basis. A dated snapshot copy receives
 new row IDs.
 
 Send the revision from GET with `PUT /api/portfolio` and exactly one CURRENT snapshot

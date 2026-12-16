@@ -615,7 +615,7 @@ function sanitizeItem(item: InvestmentItem): InvestmentItem {
     id: item.id || crypto.randomUUID(),
     name: item.name || '',
     symbol: (item.symbol || '').toUpperCase().trim(),
-    account: (item.account || '').trim(),
+    account: item.account || '',
     type: normalizedType,
     category: item.category || 'Available',
     shares: normalizedShares,
@@ -671,8 +671,8 @@ function positionSymbol(item: InvestmentItem) {
 
 function positionName(item: InvestmentItem) {
   const symbol = positionSymbol(item)
-  const label = item.name && item.name.trim().toUpperCase() !== symbol.toUpperCase() ? item.name : item.type
-  return [label, item.account].filter(Boolean).join(' · ') || 'Investment position'
+  if (item.name && item.name.trim().toUpperCase() !== symbol.toUpperCase()) return item.name
+  return [item.type, item.account].filter(Boolean).join(' · ') || 'Investment position'
 }
 
 function positionMonogram(item: InvestmentItem) {
@@ -919,10 +919,6 @@ function escapeHtml(value: string) {
           <label class="investment-editor-wide">
             <span>Asset</span>
             <el-input v-model="editorDraft.name" aria-label="Asset" placeholder="WS-TFSA-VFV, WS-TFSA-CASH, IBKR-AAPL..." />
-          </label>
-          <label v-if="portfolio.items.some(item => item.id === editingItemId && item.account)">
-            <span>Account ID</span>
-            <el-input v-model="editorDraft.account" aria-label="Account ID" placeholder="e.g. WS-TFSA" :maxlength="200" />
           </label>
           <label>
             <span>Type</span>

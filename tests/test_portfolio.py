@@ -23,16 +23,17 @@ class PortfolioTests(unittest.TestCase):
         self.addCleanup(self.conn.close)
         db.init_db(self.conn)
         self.order = dict(
-            account_id="WS-TFSA", symbol="VFV.TO", side="BUY", quantity=4, average_price=100.25,
+            holding_name="WS-TFSA-VFV", cash_name="WS-TFSA-CASH", symbol="VFV.TO",
+            side="BUY", quantity=4, average_price=100.25,
             net_amount=401, currency="CAD", filled_at="2026-06-01T10:15:00-04:00",
             source="wealthsimple", idempotency_key="demo-fill-001", expected_revision="r1", dry_run=False,
         )
         items = [
-            dict(id="vfv", account="WS-TFSA", symbol="VFV.TO", type="ETF", shares=10, costBasis=120, unitPrice=130),
-            dict(id="cash", account="WS-TFSA", type="Cash", amount=2000),
-            dict(id="usd", account="WS-TFSA", type="Cash", amount=700, currency="USD"),
-            dict(id="other", account="IBKR", symbol="VFV.TO", type="Stock", shares=2, costBasis=88, unitPrice=110),
-            dict(id="other-cash", account="IBKR", type="Cash", amount=300),
+            dict(id="vfv", name="WS-TFSA-VFV", symbol="VFV.TO", type="ETF", shares=10, costBasis=120, unitPrice=130),
+            dict(id="cash", name="WS-TFSA-CASH", type="Cash", amount=2000),
+            dict(id="usd", name="WS-TFSA-CASH", type="Cash", amount=700, currency="USD"),
+            dict(id="other", name="IBKR-VFV", symbol="VFV.TO", type="Stock", shares=2, costBasis=88, unitPrice=110),
+            dict(id="other-cash", name="IBKR-CASH", type="Cash", amount=300),
         ]
         db.save_portfolio_state(self.conn, {
             "revision": "r0", "snapshots": [{"date": "CURRENT", "id": "today", "items": items}],
@@ -138,24 +139,21 @@ class PortfolioTests(unittest.TestCase):
     def test_fail_closed_without_partial_writes(self):
         original = self.dump()
         for changes in [dict(net_amount=2001), dict(side="SELL", quantity="10.00001"),
-                        dict(expected_revision="r0"), dict(account_id="unknown"), dict(symbol="VFV"),
+                        dict(expected_revision="r0"), dict(holding_name="unknown"), dict(symbol="VFV"),
                         dict(currency="USD"), dict(symbol="NEW"), dict(quantity=0), dict(net_amount=-2),
                         dict(average_price="Infinity"), dict(filled_at="2026-01-01T00:00:00"),
-                        dict(filled_at="2026-02-31T00:00:00Z"), dict(quantity=True), dict(account_id=" ")]:
+                        dict(filled_at="2026-02-31T00:00:00Z"), dict(quantity=True), dict(cash_name=" ")]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.book(**changes)
             self.assertEqual(self.dump(), original)
-        for field in ("expected_revision", "idempotency_key"):
+        for field in ("expected_revision", "idempotency_key", "holding_name", "cash_name"):
             with self.assertRaises(ValidationError):
                 PortfolioTrade(**{k: v for k, v in self.order.items() if k != field})
 
-    def test_unbound_or_ambiguous_rows_and_missing_current(self):
+    def test_unsupported_type_and_missing_current(self):
         for sql in [
-            "UPDATE portfolio_items SET account = '', name = 'WS-TFSA-CASH' WHERE id = 'cash'",
-            "UPDATE portfolio_items SET account = '' WHERE id = 'vfv'",
-            "UPDATE portfolio_items SET account = 'WS-TFSA' WHERE id = 'other'",
-            "UPDATE portfolio_items SET account = 'WS-TFSA' WHERE id = 'other-cash'",
             "UPDATE portfolio_items SET item_type = 'Option' WHERE id = 'vfv'",
+            "UPDATE portfolio_items SET category = 'Liability' WHERE id = 'cash'",
             "UPDATE portfolio_snapshots SET date = '2026-01-01' WHERE date = 'CURRENT'",
         ]:
             with self.subTest(sql=sql):
@@ -166,9 +164,8 @@ class PortfolioTests(unittest.TestCase):
                     self.book()
                 self.assertEqual(self.dump(), before)
                 with self.conn:
-                    self.conn.execute("UPDATE portfolio_items SET account = 'WS-TFSA' WHERE id IN ('cash', 'vfv')")
-                    self.conn.execute("UPDATE portfolio_items SET account = 'IBKR' WHERE id LIKE 'other%'")
                     self.conn.execute("UPDATE portfolio_items SET item_type = 'ETF' WHERE id = 'vfv'")
+                    self.conn.execute("UPDATE portfolio_items SET category = 'Available' WHERE id = 'cash'")
 
     def use_names(self):
         with self.conn:
@@ -177,7 +174,7 @@ class PortfolioTests(unittest.TestCase):
                 ("WS-TFSA-xxxx", "vfv"), ("CAD-01", "cash"), ("Other-xxxx", "other"),
                 ("WS-TFSA-CASH", "other-cash"), ("USD-01", "usd"),
             ])
-        self.order.update(account_id=None, symbol=None, holding_name="ws-tfsa-XXXX", cash_name="cad-01")
+        self.order.update(symbol=None, holding_name="ws-tfsa-XXXX", cash_name="cad-01")
 
     def test_full_names_are_opaque_and_case_insensitive(self):
         self.use_names()
@@ -188,7 +185,7 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(result["after"]["cash_balance"], "1599")
         current = self.state()["snapshots"][0]["items"]
         self.assertEqual(current[2:], initial[2:])
-        self.assertTrue(all(not row["account"] and row["account_id"] is None for row in current))
+        self.assertTrue(all(not row["account"] and "account_id" not in row for row in current))
         self.assertEqual(self.book(holding_name="WS-TFSA-xxxx", cash_name="CAD-01"),
                          {**result, "replayed": True})
         with self.assertRaisesRegex(ValueError, "idempotency_key"):
@@ -273,7 +270,7 @@ class PortfolioTests(unittest.TestCase):
             db.init_db(conn)
             state = db.load_portfolio_state(conn)
             item = state["snapshots"][0]["items"][0]
-            self.assertIsNone(item["account_id"])
+            self.assertEqual(item["account"], "")
             self.assertEqual(item["totalCost"], "15")
             self.assertEqual(item["holding_id"], "legacy")
             item["account"] = "WS-TFSA"
@@ -281,4 +278,4 @@ class PortfolioTests(unittest.TestCase):
             db.init_db(conn)
             saved = db.load_portfolio_state(conn)
             self.assertEqual(saved["revision"], "r1")
-            self.assertEqual(saved["snapshots"][0]["items"][0]["account_id"], "WS-TFSA")
+            self.assertEqual(saved["snapshots"][0]["items"][0]["account"], "WS-TFSA")
