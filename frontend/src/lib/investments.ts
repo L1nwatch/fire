@@ -26,6 +26,7 @@ export interface InvestmentItem {
   shares?: number
   unitPrice?: number
   costBasis?: number
+  totalCost?: string
   amount: number
   currency?: string
   notes: string
@@ -67,9 +68,9 @@ export function createInvestmentItem(item?: Partial<InvestmentItem>, defaultCurr
     ? (unitPrice || (shares ? amount / (shares * multiplier) : 0))
     : amount
   const inputCostBasis = Number.isFinite(item?.costBasis) ? Number(item?.costBasis) : NaN
-  const normalizedCostBasis = Number.isFinite(inputCostBasis) && Math.abs(inputCostBasis) > 1e-9 ? inputCostBasis : defaultCostBasis
+  const normalizedCostBasis = Number.isFinite(inputCostBasis) && (item?.totalCost != null || inputCostBasis !== 0) ? inputCostBasis : defaultCostBasis
   return {
-    id: crypto.randomUUID(),
+    id: item?.id || crypto.randomUUID(),
     name: item?.name ?? '',
     symbol: item?.symbol ?? '',
     account: item?.account ?? '',
@@ -78,6 +79,7 @@ export function createInvestmentItem(item?: Partial<InvestmentItem>, defaultCurr
     shares,
     unitPrice,
     costBasis: normalizedCostBasis,
+    totalCost: item?.totalCost,
     amount,
     currency: item?.currency ?? defaultCurrency,
     notes: item?.notes ?? '',
@@ -134,6 +136,7 @@ export function investmentItemAmount(item: InvestmentItem) {
 }
 
 export function investmentItemCost(item: InvestmentItem) {
+  if (isShareBasedType(item.type) && item.totalCost != null) return Number(item.totalCost)
   if (!isShareBasedType(item.type)) {
     if (Number.isFinite(item.costBasis) && Math.abs(Number(item.costBasis)) > 1e-9) return Number(item.costBasis)
     return Number.isFinite(item.amount) ? Number(item.amount) : 0
@@ -179,7 +182,7 @@ export function createSnapshotFromPrevious(previous?: InvestmentSnapshot): Inves
     currency: previous?.currency ?? 'CAD',
     notes: '',
     items: previous?.items.length
-      ? previous.items.map((item) => createInvestmentItem(item, previous.currency))
+      ? previous.items.map((item) => createInvestmentItem({ ...item, id: undefined }, previous.currency))
       : [createInvestmentItem(undefined, previous?.currency ?? 'CAD')],
   }
 }

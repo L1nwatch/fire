@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Delete, Plus, Refresh } from '@element-plus/icons-vue'
-import { fetchLatestQuote, fetchMarketSentiment, fetchPortfolioState, savePortfolioStateToDb, type MarketSentimentSeries, type MarketSentimentState } from '../lib/api'
+import { fetchLatestQuote, fetchMarketSentiment, fetchPortfolioState, createPortfolioSaver, type MarketSentimentSeries, type MarketSentimentState } from '../lib/api'
 import { chartThemeColors } from '../lib/chartTheme'
 import { convertMoney, currencyOptions, displayCurrency, formatMoney, normalizeCurrency } from '../lib/currency'
 import {
@@ -28,7 +28,8 @@ const AUTO_REFRESH_MS = 2 * 60 * 1000
 const { isDark } = useTheme()
 
 const portfolio = ref<InvestmentSnapshot>(createCurrentPortfolio())
-const loaded = ref(false)
+let savePortfolio: ReturnType<typeof createPortfolioSaver> | undefined
+const quoteError = ref('')
 const saveError = ref('')
 const quoteLoadingIds = ref<Record<string, boolean>>({})
 const autoRefreshing = ref(false)
@@ -157,9 +158,9 @@ const allocationEntries = computed(() => {
 watch(
   portfolio,
   async (nextPortfolio) => {
-    if (!loaded.value) return
+    if (!savePortfolio) return
     try {
-      await savePortfolioStateToDb({ snapshots: [sanitizePortfolio(nextPortfolio)] })
+      await savePortfolio({ snapshots: [sanitizePortfolio(nextPortfolio)] })
       saveError.value = ''
     } catch (error) {
       saveError.value = error instanceof Error ? error.message : 'Failed to save investment data'
@@ -176,12 +177,14 @@ onMounted(async () => {
   void loadMarketSentiment()
   try {
     const state = await fetchPortfolioState()
-    portfolio.value = state.snapshots[0] ? normalizePortfolio(state.snapshots[0]) : createCurrentPortfolio()
+    const current = state.snapshots.find((snapshot) => snapshot.date === CURRENT_PORTFOLIO_DATE)
+    portfolio.value = current ? normalizePortfolio(current) : createCurrentPortfolio()
+    await nextTick()
+    savePortfolio = createPortfolioSaver(state.revision)
     saveError.value = ''
   } catch (error) {
     saveError.value = error instanceof Error ? error.message : 'Failed to load investment data'
-  } finally {
-    loaded.value = true
+    return
   }
   await refreshAllQuotes({ silent: true })
   startAutoRefresh()
@@ -251,7 +254,7 @@ async function refreshQuote(item: InvestmentItem, options: { silent?: boolean } 
   const lookupSymbol = investmentItemLookupSymbol(item)
   if (!lookupSymbol) {
     if (!options.silent) {
-      saveError.value = 'Please enter a stock/ETF symbol first.'
+      quoteError.value = 'Please enter a stock/ETF symbol first.'
     }
     return
   }
@@ -263,26 +266,29 @@ async function refreshQuote(item: InvestmentItem, options: { silent?: boolean } 
       : 0
     item.unitPrice = fallback
     if (!options.silent) {
-      saveError.value = 'Shorthand option symbols (e.g. QQQ.PUT) have no live quote feed; using cost basis as estimate.'
+      quoteError.value = 'Shorthand option symbols (e.g. QQQ.PUT) have no live quote feed; using cost basis as estimate.'
     }
     return
   }
   quoteLoadingIds.value = { ...quoteLoadingIds.value, [item.id]: true }
   try {
     const quote = await fetchLatestQuote(lookupSymbol)
+    const quoteCurrency = (quote.currency || '').toUpperCase()
+    if (item.currency && quoteCurrency && item.currency !== quoteCurrency) {
+      throw new Error(`Quote for ${lookupSymbol} is in ${quoteCurrency}. Check the holding currency.`)
+    }
     // Keep user's explicit symbol text (e.g. FBTC.CA) instead of replacing with provider aliases.
     item.symbol = enteredSymbol || quote.symbol
-    item.unitPrice = round2(quote.price)
-    const quoteCurrency = (quote.currency || '').toUpperCase()
+    item.unitPrice = quote.price
     if (currencyOptions.includes(quoteCurrency as (typeof currencyOptions)[number])) {
       item.currency = quoteCurrency
     }
     if (!options.silent) {
-      saveError.value = ''
+      quoteError.value = ''
     }
   } catch (error) {
     if (!options.silent) {
-      saveError.value = error instanceof Error ? error.message : `Failed to fetch quote for ${lookupSymbol}`
+      quoteError.value = error instanceof Error ? error.message : `Failed to fetch quote for ${lookupSymbol}`
     }
   } finally {
     quoteLoadingIds.value = { ...quoteLoadingIds.value, [item.id]: false }
@@ -593,32 +599,30 @@ function normalizePortfolio(snapshot: InvestmentSnapshot): InvestmentSnapshot {
 
 function sanitizePortfolio(snapshot: InvestmentSnapshot): InvestmentSnapshot {
   return {
-    ...normalizePortfolio(snapshot),
+    ...snapshot,
     items: snapshot.items.map((item) => sanitizeItem(item)),
   }
 }
 
 function sanitizeItem(item: InvestmentItem): InvestmentItem {
   const normalizedType = item.type || 'Other'
-  const normalizedShares = Number.isFinite(item.shares) ? round2(item.shares || 0) : 0
-  const normalizedUnitPrice = Number.isFinite(item.unitPrice) ? round2(item.unitPrice || 0) : 0
+  const normalizedShares = Number.isFinite(item.shares) ? item.shares || 0 : 0
+  const normalizedUnitPrice = Number.isFinite(item.unitPrice) ? item.unitPrice || 0 : 0
   const defaultCostBasis = isShareBasedType(normalizedType)
     ? normalizedUnitPrice
-    : (Number.isFinite(item.amount) ? round2(item.amount || 0) : 0)
+    : (Number.isFinite(item.amount) ? item.amount || 0 : 0)
   return {
     id: item.id || crypto.randomUUID(),
     name: item.name || '',
     symbol: (item.symbol || '').toUpperCase().trim(),
-    account: item.account || '',
+    account: (item.account || '').trim(),
     type: normalizedType,
     category: item.category || 'Available',
     shares: normalizedShares,
     unitPrice: normalizedUnitPrice,
-    costBasis:
-      Number.isFinite(item.costBasis) && Math.abs(Number(item.costBasis)) > 1e-9
-        ? round2(item.costBasis || 0)
-        : defaultCostBasis,
-    amount: Number.isFinite(item.amount) ? round2(item.amount || 0) : round2(investmentItemAmount(item)),
+    costBasis: Number.isFinite(item.costBasis) ? item.costBasis : defaultCostBasis,
+    totalCost: item.totalCost,
+    amount: Number.isFinite(item.amount) ? item.amount || 0 : investmentItemAmount(item),
     currency: item.currency || portfolio.value.currency || 'CAD',
     notes: item.notes || '',
   }
@@ -667,8 +671,8 @@ function positionSymbol(item: InvestmentItem) {
 
 function positionName(item: InvestmentItem) {
   const symbol = positionSymbol(item)
-  if (item.name && item.name.trim().toUpperCase() !== symbol.toUpperCase()) return item.name
-  return [item.type, item.account].filter(Boolean).join(' · ') || 'Investment position'
+  const label = item.name && item.name.trim().toUpperCase() !== symbol.toUpperCase() ? item.name : item.type
+  return [label, item.account || 'Account unassigned'].filter(Boolean).join(' · ')
 }
 
 function positionMonogram(item: InvestmentItem) {
@@ -741,6 +745,7 @@ function escapeHtml(value: string) {
       </div>
     </div>
 
+    <el-alert v-if="quoteError" :title="quoteError" type="warning" show-icon :closable="false" class="page-alert" />
     <el-alert v-if="saveError" :title="saveError" type="warning" show-icon :closable="false" class="page-alert" />
 
     <section class="market-sentiment-panel">
@@ -916,8 +921,12 @@ function escapeHtml(value: string) {
             <el-input v-model="editorDraft.name" aria-label="Asset" placeholder="AAPL, BTC, Cash, SPY..." />
           </label>
           <label>
+            <span>Account ID</span>
+            <el-input v-model="editorDraft.account" aria-label="Account ID" placeholder="e.g. WS-TFSA" :maxlength="200" />
+          </label>
+          <label>
             <span>Type</span>
-            <el-select v-model="editorDraft.type" aria-label="Type" filterable allow-create default-first-option>
+            <el-select v-model="editorDraft.type" @change="editorDraft.totalCost = undefined" aria-label="Type" filterable allow-create default-first-option>
               <el-option v-for="itemType in investmentTypeOptions" :key="itemType" :label="itemType" :value="itemType" />
             </el-select>
           </label>
@@ -939,19 +948,23 @@ function escapeHtml(value: string) {
           </label>
           <label v-if="isShareBasedType(editorDraft.type)">
             <span>Shares</span>
-            <el-input-number v-model="editorDraft.shares" aria-label="Shares" inputmode="decimal" :precision="2" :controls="false" />
+            <el-input-number v-model="editorDraft.shares" @change="editorDraft.totalCost = undefined" aria-label="Shares" inputmode="decimal" :controls="false" />
           </label>
           <label v-if="isShareBasedType(editorDraft.type)">
             <span>Cost / Unit</span>
-            <el-input-number v-model="editorDraft.costBasis" aria-label="Cost / Unit" inputmode="decimal" :precision="2" :controls="false" />
+            <el-input-number v-model="editorDraft.costBasis" @change="editorDraft.totalCost = undefined" aria-label="Cost / Unit" inputmode="decimal" :controls="false" />
           </label>
-          <label v-if="isShareBasedType(editorDraft.type)" class="investment-editor-wide">
+          <label v-if="isShareBasedType(editorDraft.type)">
+            <span>Total cost</span>
+            <el-input :model-value="editorDraft.totalCost ?? formatNumber(investmentItemCost(editorDraft))" aria-label="Total cost" readonly />
+          </label>
+          <label v-if="isShareBasedType(editorDraft.type)">
             <span>Market / Unit</span>
             <el-input :model-value="formatNumber(editorDraft.unitPrice)" aria-label="Market / Unit" readonly />
           </label>
           <label v-else>
             <span>Amount</span>
-            <el-input-number v-model="editorDraft.amount" aria-label="Amount" inputmode="decimal" :precision="2" :controls="false" />
+            <el-input-number v-model="editorDraft.amount" aria-label="Amount" inputmode="decimal" :controls="false" />
           </label>
           <label class="investment-editor-wide">
             <span>Notes</span>

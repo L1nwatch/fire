@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 from fastapi import HTTPException
 
-from app.db import connect
+from .db import connect
 
 SOURCE_URL = "https://www.bankofcanada.ca/rates/exchange/daily-exchange-rates/"
 API_URL = "https://www.bankofcanada.ca/valet/observations/FXCNYCAD,FXUSDCAD,FXEURCAD/json?recent=10"

@@ -41,22 +41,39 @@ export async function saveInvestmentStateToDb(state: InvestmentState): Promise<v
   }
 }
 
-export async function fetchPortfolioState(): Promise<InvestmentState> {
+type PortfolioState = InvestmentState & { revision: string }
+
+export async function fetchPortfolioState(): Promise<PortfolioState> {
   const response = await fetch(`${apiBase}/api/portfolio`)
   if (!response.ok) {
     throw new Error(`Failed to load portfolio: ${response.status}`)
   }
-  return (await response.json()) as InvestmentState
+  return (await response.json()) as PortfolioState
 }
 
-export async function savePortfolioStateToDb(state: InvestmentState): Promise<void> {
-  const response = await fetch(`${apiBase}/api/portfolio`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(state),
-  })
-  if (!response.ok) {
-    throw new Error(`Failed to save portfolio: ${response.status}`)
+// Quote refreshes may finish concurrently. Serialize each editor's saves and
+// advance only on our own successful response. A conflict freezes the queue.
+export function createPortfolioSaver(revision: string) {
+  let pending = Promise.resolve()
+  let conflict = false
+  const reload = 'Portfolio changed elsewhere. Changes were not saved. Reload before editing again.'
+  return (state: InvestmentState) => {
+    const save = pending.then(async () => {
+      if (conflict) throw new Error(reload)
+      const response = await fetch(`${apiBase}/api/portfolio`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...state, revision }),
+      })
+      if (response.status === 409) {
+        conflict = true
+        throw new Error(reload)
+      }
+      if (!response.ok) throw new Error(`Failed to save portfolio: ${response.status}`)
+      revision = (await response.json()).revision
+    })
+    pending = save.catch(() => {})
+    return save
   }
 }
 

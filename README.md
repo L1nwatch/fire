@@ -35,3 +35,39 @@ Fire uses the Bank of Canada's latest daily reference rates for CAD, CNY, USD, a
 `GET /api/exchange-rates` returns CAD per unit of each currency, the observation date, source, fetch time, and a stale flag. The backend refreshes hourly and persists its last successful response in SQLite; the browser also keeps a validated cache. Failed updates retain that cache with a visible warning. Without any valid rates, the app asks for a retry instead of displaying invented converted totals.
 
 Run the backend regression tests from `vendor/fire` with `../../.venv/bin/python -m unittest discover -s tests`. Run the frontend currency tests with `npm test` from `frontend`.
+
+## Current portfolio and completed fills
+
+The Investment page edits the snapshot whose date is `CURRENT`. Set **Account ID** on
+both the security and its cash row. Use a unique, stable account key such as `WS-TFSA`
+and enter the actual ticker in **Symbol**. Each account needs exactly one Cash position
+per settlement currency. Blank account fields remain unassigned, including legacy rows
+whose names mention a broker.
+
+`GET /api/portfolio` returns `revision` and `snapshots`. The original numeric fields
+remain available. Each item also includes `holding_id` (the persisted `id`), `account_id`
+(the trimmed, case-sensitive account key or null), and decimal strings `sharesExact`,
+`totalCost` and `amountExact`. The UI uses the stored cost for returns. Only edits to
+quantity or unit cost reset a security's cost basis. A dated snapshot copy receives
+new row IDs.
+
+Send the revision from GET with `PUT /api/portfolio` and exactly one CURRENT snapshot
+with its existing ID and complete items. Dated snapshots are ignored. A successful
+save returns `{"ok":true,"revision":"r18"}` for a previous version of `r17`. A missing
+or stale revision returns HTTP 409. Reload and reconcile the edit before resubmitting.
+
+At startup Fire upgrades the database selected by `FIRE_DATABASE_PATH` (default
+`data/fire.sqlite3`). Back up the SQLite database before upgrading. The migration
+preserves IDs and derives legacy costs from stored shares and unit costs. Earlier
+rounding cannot be recovered from those numbers. The version and `portfolio_trades`
+audit tables are independent of snapshot replacement.
+
+The host's [MCP contract](https://github.com/L1nwatch/FengDock/blob/main/docs/portfolio-mcp.md)
+documents `record_portfolio_trade`. Fire implements this in `app/portfolio.py` for
+existing Stock and ETF positions. Both it and web saves use SQLite write transactions
+with the same revision. A fully sold position retains its ID, symbol and quote at zero
+shares. No brokerage connection or trade HTTP endpoint is needed.
+
+The backend test command above runs migration, accounting, concurrent writer and
+rollback tests on temporary SQLite databases. Run `npm test` and `npm run build`
+in `frontend` to verify ID preservation, cost display and save sequencing.

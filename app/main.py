@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from datetime import date, datetime, timezone
 from csv import DictReader
 from io import StringIO
@@ -15,9 +16,10 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from app.exchange_rates import get_exchange_rates
 
-from app.db import (
+from .exchange_rates import get_exchange_rates
+from .db import (
+    PortfolioConflict,
     connect,
     init_db,
     load_finance_state,
@@ -94,16 +96,19 @@ def put_investments(state: dict[str, Any]) -> dict[str, bool]:
 @app.get("/api/portfolio")
 def get_portfolio() -> dict[str, Any]:
     with connect() as conn:
-        init_db(conn)
         return load_portfolio_state(conn)
 
 
 @app.put("/api/portfolio")
-def put_portfolio(state: dict[str, Any]) -> dict[str, bool]:
-    with connect() as conn:
-        init_db(conn)
-        save_portfolio_state(conn, state)
-    return {"ok": True}
+def put_portfolio(state: dict[str, Any]) -> dict[str, Any]:
+    try:
+        with connect() as conn:
+            revision = save_portfolio_state(conn, state)
+    except PortfolioConflict as exc:
+        raise HTTPException(409, detail={"message": str(exc), "revision": exc.revision}) from exc
+    except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as exc:
+        raise HTTPException(422, detail="Invalid CURRENT portfolio") from exc
+    return {"ok": True, "revision": revision}
 
 
 @app.get("/api/market/quote")

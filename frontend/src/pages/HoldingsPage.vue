@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
-import { fetchInvestmentState, fetchPortfolioState, saveInvestmentStateToDb, savePortfolioStateToDb } from '../lib/api'
+import { fetchInvestmentState, fetchPortfolioState, saveInvestmentStateToDb, createPortfolioSaver } from '../lib/api'
 import { chartThemeColors } from '../lib/chartTheme'
 import { currencyOptions, displayCurrency, formatMoney } from '../lib/currency'
 import { useTheme } from '../lib/theme'
@@ -31,6 +31,7 @@ const investments = ref<InvestmentState>(emptyInvestmentState())
 const selectedSnapshotId = ref('')
 const loaded = ref(false)
 const saveError = ref('')
+let savePortfolio: ReturnType<typeof createPortfolioSaver> | undefined
 const showEditor = ref(false)
 const chartEl = ref<HTMLDivElement | null>(null)
 const activeChartPoint = ref<{ date: string; displayTotal: number } | null>(null)
@@ -80,7 +81,7 @@ watch(
     if (!loaded.value) return
     try {
       if (isPortfolioMode.value) {
-        await savePortfolioStateToDb(nextState)
+        await savePortfolio?.(nextState)
       } else {
         await saveInvestmentStateToDb(nextState)
       }
@@ -135,7 +136,14 @@ const displayModeLabel = computed(() => {
 async function loadInvestments() {
   loaded.value = false
   try {
-    investments.value = isPortfolioMode.value ? await fetchPortfolioState() : await fetchInvestmentState()
+    if (isPortfolioMode.value) {
+      const state = await fetchPortfolioState()
+      savePortfolio = createPortfolioSaver(state.revision)
+      investments.value = state
+    } else {
+      investments.value = await fetchInvestmentState()
+    }
+    await nextTick()
     selectedSnapshotId.value = snapshots.value[0]?.id ?? ''
     saveError.value = ''
   } catch (error) {

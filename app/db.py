@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import sqlite3
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT_DIR / "data"
-DB_PATH = DATA_DIR / "fire.sqlite3"
+DB_PATH = Path(os.getenv("FIRE_DATABASE_PATH", DATA_DIR / "fire.sqlite3"))
 PASSIVE_INCOME_TOKENS = (
     "interest",
     "dividend",
@@ -159,6 +162,21 @@ def init_db(conn: sqlite3.Connection) -> None:
             position INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS portfolio_version (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            revision INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO portfolio_version VALUES (1, 0);
+
+        CREATE TABLE IF NOT EXISTS portfolio_trades (
+            trade_id TEXT PRIMARY KEY,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            actor TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS market_sentiment_series (
             series_key TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -217,6 +235,13 @@ def init_db(conn: sqlite3.Connection) -> None:
         row["name"]
         for row in conn.execute("PRAGMA table_info(portfolio_items)").fetchall()
     }
+    # Nullable for legacy rows. Derive their initial values once from the stored
+    # numbers, without rewriting historical snapshots or rounding to cents.
+    for column in ("shares_exact", "total_cost", "amount_exact"):
+        if column not in portfolio_item_columns:
+            conn.execute(f"ALTER TABLE portfolio_items ADD COLUMN {column} TEXT")
+    if "account" not in portfolio_item_columns:
+        conn.execute("ALTER TABLE portfolio_items ADD COLUMN account TEXT NOT NULL DEFAULT ''")
     if "currency" not in portfolio_item_columns:
         conn.execute("ALTER TABLE portfolio_items ADD COLUMN currency TEXT NOT NULL DEFAULT 'CAD'")
         conn.execute(
@@ -265,7 +290,8 @@ def init_db(conn: sqlite3.Connection) -> None:
         """
         UPDATE portfolio_items
         SET amount = shares * unit_price * 100
-        WHERE lower(item_type) = 'option'
+        WHERE lower(item_type) = 'option' AND amount_exact IS NULL
+          AND snapshot_id IN (SELECT id FROM portfolio_snapshots WHERE date = 'CURRENT')
           AND abs(shares) > 1e-9
           AND abs(unit_price) > 1e-9
           AND abs(amount - (shares * unit_price)) <= 1e-6
@@ -775,15 +801,133 @@ def load_investment_state(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 def save_investment_state(conn: sqlite3.Connection, state: dict[str, Any]) -> None:
-    _save_snapshot_state(conn, state, "investment_snapshots", "investment_items")
+    with conn:
+        conn.execute("DELETE FROM investment_items")
+        conn.execute("DELETE FROM investment_snapshots")
+        _insert_snapshots(conn, state["snapshots"], "investment_snapshots", "investment_items")
+
+
+class PortfolioConflict(ValueError):
+    def __init__(self, revision: str):
+        self.revision = revision
+        super().__init__(f"Portfolio revision conflict (current {revision}). Reload before saving.")
+
+
+def portfolio_revision(conn: sqlite3.Connection) -> str:
+    row = conn.execute("SELECT revision FROM portfolio_version WHERE id = 1").fetchone()
+    return f"r{row[0]}"
+
+
+def check_portfolio_revision(conn: sqlite3.Connection, expected: str | None) -> None:
+    current = portfolio_revision(conn)
+    if expected != current:
+        raise PortfolioConflict(current)
+
+
+def advance_portfolio_revision(conn: sqlite3.Connection) -> str:
+    conn.execute("UPDATE portfolio_version SET revision = revision + 1 WHERE id = 1")
+    return portfolio_revision(conn)
+
+
+def decimal_text(value: Decimal) -> str:
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def portfolio_values(row: sqlite3.Row) -> tuple[Decimal, Decimal, Decimal]:
+    """Exact quantity, total cost and amount. REAL columns are display mirrors."""
+    shares = Decimal(row["shares_exact"] or str(row["shares"]))
+    amount = Decimal(row["amount_exact"] or str(row["amount"]))
+    if row["total_cost"] is not None:
+        total = Decimal(row["total_cost"])
+    elif is_share_based_type(row["item_type"]):
+        with localcontext(prec=60):
+            total = shares * Decimal(str(row["cost_basis"])) * int(investment_contract_multiplier(row["item_type"]))
+    else:
+        total = amount if row["item_type"].lower() == "cash" else Decimal(str(row["cost_basis"]))
+    return shares, total, amount
+
+
+def _portfolio_fields(row: sqlite3.Row) -> dict[str, Any]:
+    shares, total, amount = portfolio_values(row)
+    account = (row["account"] or "").strip()
+    return {
+        "holding_id": row["id"],
+        "account": account,
+        "account_id": account or None,
+        "sharesExact": decimal_text(shares),
+        "totalCost": decimal_text(total),
+        "amountExact": decimal_text(amount),
+    }
 
 
 def load_portfolio_state(conn: sqlite3.Connection) -> dict[str, Any]:
-    return _load_snapshot_state(conn, "portfolio_snapshots", "portfolio_items")
+    # Pin the version and all snapshot/item reads to the same SQLite snapshot.
+    with conn:
+        conn.execute("BEGIN")
+        revision = portfolio_revision(conn)
+        state = _load_snapshot_state(conn, "portfolio_snapshots", "portfolio_items")
+        return {"revision": revision, **state}
 
 
-def save_portfolio_state(conn: sqlite3.Connection, state: dict[str, Any]) -> None:
-    _save_snapshot_state(conn, state, "portfolio_snapshots", "portfolio_items")
+def save_portfolio_state(conn: sqlite3.Connection, state: dict[str, Any]) -> str:
+    """Replace CURRENT under the same lock as trades. Never replace dated history."""
+    with conn, localcontext(prec=60):
+        conn.execute("BEGIN IMMEDIATE")
+        check_portfolio_revision(conn, state.get("revision"))
+        snapshots = state.get("snapshots")
+        if not isinstance(snapshots, list) or not all(isinstance(s, dict) for s in snapshots):
+            raise ValueError("Expected portfolio snapshots")
+        current = [s for s in snapshots if s.get("date") == "CURRENT"]
+        if len(current) != 1 or not isinstance(current[0].get("items"), list):
+            raise ValueError("Expected one CURRENT snapshot with items")
+        snapshot = current[0]
+        for entity in (snapshot, *snapshot["items"]):
+            if not isinstance(entity, dict) or not isinstance(entity.get("id"), str) or not entity["id"].strip():
+                raise ValueError("Snapshot and item IDs are required")
+        old = conn.execute("SELECT id FROM portfolio_snapshots WHERE date = 'CURRENT'").fetchone()
+        previous = {}
+        if old:
+            if snapshot["id"] != old["id"]:
+                raise ValueError("CURRENT snapshot id cannot change")
+            previous = {row["id"]: row for row in conn.execute(
+                "SELECT * FROM portfolio_items WHERE snapshot_id = ?", (old["id"],)
+            )}
+            conn.execute("DELETE FROM portfolio_items WHERE snapshot_id = ?", (old["id"],))
+            conn.execute("DELETE FROM portfolio_snapshots WHERE id = ?", (old["id"],))
+        _insert_snapshots(conn, current, "portfolio_snapshots", "portfolio_items", previous)
+        return advance_portfolio_revision(conn)
+
+
+def _save_exact_values(
+    conn: sqlite3.Connection, item: dict[str, Any], old: sqlite3.Row | None,
+    item_type: str, shares: float, cost_basis: float, amount: float, unit_price: float,
+) -> None:
+    # A price refresh or note edit must not convert exact values back through
+    # JavaScript numbers. Only intentional quantity / basis edits reset cost.
+    quantity = Decimal(str(shares))
+    balance = Decimal(str(amount))
+    total = None
+    if old is not None and old["item_type"] == item_type:
+        old_shares, old_total, old_amount = portfolio_values(old)
+        if shares == old["shares"]:
+            quantity = old_shares
+            if cost_basis == old["cost_basis"]:
+                total = old_total
+        if amount == old["amount"]:
+            balance = old_amount
+    if is_share_based_type(item_type):
+        units = quantity * int(investment_contract_multiplier(item_type))
+        if total is None:
+            total = units * Decimal(str(cost_basis))
+        if units and unit_price:
+            balance = abs(units * Decimal(str(unit_price))).copy_sign(Decimal(str(amount)))
+    else:
+        total = balance if item_type == "Cash" else Decimal(str(cost_basis))
+    conn.execute(
+        "UPDATE portfolio_items SET shares_exact = ?, total_cost = ?, amount_exact = ? WHERE id = ?",
+        (decimal_text(quantity), decimal_text(total), decimal_text(balance), item["id"]),
+    )
 
 
 def load_market_sentiment_cache(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -885,6 +1029,7 @@ def _load_snapshot_state(conn: sqlite3.Connection, snapshot_table: str, item_tab
                         "amount": item["amount"],
                         "currency": item["currency"] or snapshot["currency"],
                         "notes": item["notes"],
+                        **(_portfolio_fields(item) if item_table == "portfolio_items" else {}),
                     }
                     for item in items
                 ],
@@ -893,10 +1038,11 @@ def _load_snapshot_state(conn: sqlite3.Connection, snapshot_table: str, item_tab
     return {"snapshots": snapshots}
 
 
-def _save_snapshot_state(conn: sqlite3.Connection, state: dict[str, Any], snapshot_table: str, item_table: str) -> None:
-    conn.execute(f"DELETE FROM {item_table}")
-    conn.execute(f"DELETE FROM {snapshot_table}")
-    for snapshot in state.get("snapshots", []):
+def _insert_snapshots(
+    conn: sqlite3.Connection, snapshots: list[dict[str, Any]], snapshot_table: str,
+    item_table: str, previous: dict[str, sqlite3.Row] | None = None,
+) -> None:
+    for snapshot in snapshots:
         conn.execute(
             f"""
             INSERT INTO {snapshot_table} (id, date, currency, notes)
@@ -920,7 +1066,19 @@ def _save_snapshot_state(conn: sqlite3.Connection, state: dict[str, Any], snapsh
             computed_amount = shares * unit_price * multiplier
             amount = computed_amount if is_share_based_type(item_type) and abs(computed_amount) > 1e-9 else input_amount
             amount = normalize_investment_amount(item_category, amount)
-            if is_share_based_type(item_type):
+            account = item.get("account", "")
+            if previous is not None:
+                account = item.get("account", item.get("account_id")) or ""
+                if not isinstance(account, str):
+                    raise ValueError("Account ID must be text")
+                account = account.strip()
+                if not all(math.isfinite(n) for n in (shares, unit_price, input_cost_basis, amount)):
+                    raise ValueError("Portfolio numbers must be finite")
+            if previous is not None and item_type == "Cash":
+                cost_basis = amount
+            elif previous is not None and is_share_based_type(item_type) and item.get("costBasis") is not None:
+                cost_basis = input_cost_basis
+            elif is_share_based_type(item_type):
                 cost_basis = input_cost_basis if abs(input_cost_basis) > 1e-9 else unit_price
             else:
                 cost_basis = input_cost_basis if abs(input_cost_basis) > 1e-9 else input_amount
@@ -935,7 +1093,7 @@ def _save_snapshot_state(conn: sqlite3.Connection, state: dict[str, Any], snapsh
                     snapshot["id"],
                     item.get("name", ""),
                     item.get("symbol", ""),
-                    item.get("account", ""),
+                    account,
                     item_type,
                     item_category,
                     shares,
@@ -947,4 +1105,7 @@ def _save_snapshot_state(conn: sqlite3.Connection, state: dict[str, Any], snapsh
                     position,
                 ),
             )
-    conn.commit()
+            if previous is not None:
+                _save_exact_values(
+                    conn, item, previous.get(item["id"]), item_type, shares, cost_basis, amount, unit_price,
+                )
