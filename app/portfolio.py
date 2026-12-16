@@ -9,15 +9,13 @@ from decimal import Decimal, localcontext
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, model_validator
 
-from .db import (
-    advance_portfolio_revision, check_portfolio_revision, decimal_text,
-    portfolio_account, portfolio_name_parts, portfolio_values,
-)
+from .db import advance_portfolio_revision, check_portfolio_revision, decimal_text, portfolio_values
 
 
 Identifier = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=200)]
+AssetName = Annotated[str, StringConstraints(strict=True, pattern=r"\S")]
 TradeAmount = Annotated[Decimal, Field(gt=0, max_digits=24, decimal_places=12, allow_inf_nan=False)]
 FilledAt = Annotated[str, Field(
     strict=True, pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$",
@@ -30,8 +28,10 @@ Currency = Annotated[str, Field(strict=True, pattern=r"^[A-Za-z]{3}$")]
 class PortfolioTrade(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    holding_name: AssetName | None = None
+    cash_name: AssetName | None = None
     account_id: Identifier | None = None
-    symbol: Identifier
+    symbol: Identifier | None = None
     side: Literal["BUY", "SELL"]
     quantity: TradeAmount
     average_price: TradeAmount
@@ -45,8 +45,19 @@ class PortfolioTrade(BaseModel):
 
     @field_validator("symbol", "currency")
     @classmethod
-    def uppercase(cls, value: str) -> str:
-        return value.upper()
+    def uppercase(cls, value: str | None) -> str | None:
+        return value.upper() if value is not None else None
+
+    @model_validator(mode="after")
+    def check_target(self) -> PortfolioTrade:
+        if self.holding_name is not None or self.cash_name is not None:
+            if not self.holding_name or not self.cash_name:
+                raise ValueError("Supply both holding_name and cash_name from CURRENT")
+            if self.account_id is not None:
+                raise ValueError("Omit account_id when using Fire names")
+        elif not (self.account_id and self.symbol):
+            raise ValueError("Supply holding_name and cash_name from CURRENT")
+        return self
 
     @field_validator("filled_at")
     @classmethod
@@ -55,62 +66,46 @@ class PortfolioTrade(BaseModel):
 
     def canonical_fill(self) -> dict[str, str | None]:
         # The execution is independent of retries, previews and newer versions.
-        return {
+        fill = {
             "account_id": self.account_id, "symbol": self.symbol, "side": self.side,
             "quantity": decimal_text(self.quantity), "average_price": decimal_text(self.average_price),
             "net_amount": decimal_text(self.net_amount), "currency": self.currency,
             "filled_at": self.filled_at, "source": self.source,
         }
+        # Keep previously booked account_id requests replayable without new keys.
+        if self.holding_name and self.cash_name:
+            fill.update(holding_name=self.holding_name.casefold(), cash_name=self.cash_name.casefold())
+        return fill
 
 
-def _matches_security(row: sqlite3.Row, symbol: str) -> bool:
-    if row["item_type"].lower() == "cash":
-        return False
-    ticker = row["symbol"].strip().upper()
-    if ticker == symbol:
-        return True
-    # Accept the complete Fire name, including the broker and account. A
-    # descriptive label cannot redirect a trade to a different ticker.
-    parts = portfolio_name_parts(row)
-    return bool(
-        parts and row["name"].strip().upper() == symbol
-        and (not ticker or parts[1] in {ticker, ticker.rpartition(".")[0]})
-    )
-
-
-def _resolve_items(conn: sqlite3.Connection, trade: PortfolioTrade) -> tuple[sqlite3.Row, sqlite3.Row, str]:
+def _resolve_items(conn: sqlite3.Connection, trade: PortfolioTrade) -> tuple[sqlite3.Row, sqlite3.Row]:
     rows = conn.execute(
         """SELECT i.* FROM portfolio_items i JOIN portfolio_snapshots s ON i.snapshot_id = s.id
            WHERE s.date = 'CURRENT' AND upper(trim(i.currency)) = ?""", (trade.currency,),
     ).fetchall()
-    broker = {"wealthsimple": "WS", "ws": "WS", "ibkr": "IBKR", "interactive brokers": "IBKR"}.get(
-        trade.source.casefold()
-    )
-    positions = []
-    for row in rows:
-        if not _matches_security(row, trade.symbol):
-            continue
-        account = portfolio_account(row)
-        if trade.account_id is not None and account != trade.account_id:
-            continue
-        prefix = (account or "").split("-", 1)[0].upper()
-        if broker and prefix in {"WS", "IBKR"} and prefix != broker:
-            continue
-        positions.append((row, account))
+    if trade.holding_name and trade.cash_name:
+        # Names are opaque. Neither the ticker nor the broker defines a cash row.
+        positions = [r for r in rows if (r["name"] or "").casefold() == trade.holding_name.casefold()]
+        cash = [r for r in rows if (r["name"] or "").casefold() == trade.cash_name.casefold()]
+    else:
+        # Compatibility for portfolios with an explicitly stored account.
+        rows = [r for r in rows if (r["account"] or "").strip() == trade.account_id]
+        positions = [r for r in rows if r["item_type"].lower() != "cash"
+                     and (r["symbol"] or "").strip().upper() == trade.symbol]
+        cash = [r for r in rows if r["item_type"].lower() == "cash"]
     if len(positions) != 1:
-        raise ValueError("Expected exactly one CURRENT holding. Use the full Fire name or exact account_id.")
-    position, account = positions[0]
-    if not account:
-        raise ValueError("Missing or conflicting account. Check the Fire holding name and account.")
-    if position["item_type"].lower() not in {"stock", "etf"}:
+        raise ValueError("Expected exactly one CURRENT holding in this currency")
+    if positions[0]["item_type"].lower() not in {"stock", "etf"}:
         raise ValueError("Only existing Stock and ETF positions are supported")
-    # Never use the availability of cash to choose between securities.
-    cash = [row for row in rows if row["item_type"].lower() == "cash" and portfolio_account(row) == account]
-    if len(cash) != 1:
-        raise ValueError(f"Expected exactly one CURRENT {trade.currency} Cash row for {account}")
-    if any(row["category"].lower() == "liability" for row in (position, cash[0])):
+    if len(cash) != 1 or cash[0]["item_type"].lower() != "cash":
+        raise ValueError("Expected exactly one CURRENT Cash row in this currency")
+    if trade.symbol and (positions[0]["symbol"] or "").strip().upper() != trade.symbol:
+        raise ValueError("Ticker differs from the named holding")
+    if (positions[0]["account"] or "").strip() != (cash[0]["account"] or "").strip():
+        raise ValueError("Holding and cash have different saved accounts")
+    if any(row["category"].lower() == "liability" for row in (positions[0], cash[0])):
         raise ValueError("Cannot trade a liability")
-    return position, cash[0], account
+    return positions[0], cash[0]
 
 
 def _balances(shares: Decimal, total: Decimal, cash: Decimal) -> dict[str, str]:
@@ -141,7 +136,7 @@ def record_portfolio_trade(
             return {**json.loads(prior["result_json"]), "replayed": True, "dry_run": trade.dry_run}
 
         check_portfolio_revision(conn, trade.expected_revision)
-        position, cash, account = _resolve_items(conn, trade)
+        position, cash = _resolve_items(conn, trade)
         shares, total, _ = portfolio_values(position)
         balance = portfolio_values(cash)[2]
         price = Decimal(str(position["unit_price"]))
@@ -165,12 +160,15 @@ def record_portfolio_trade(
         after = _balances(shares, total, balance)
         if trade.side == "SELL" and shares:
             after["average_cost"] = before["average_cost"]
+        receipt_fill = fill.copy()
+        if trade.holding_name:
+            receipt_fill.update(holding_name=position["name"], cash_name=cash["name"], symbol=position["symbol"])
         result = {
             "dry_run": trade.dry_run, "replayed": False, "trade_id": None,
             "previous_revision": trade.expected_revision, "revision": trade.expected_revision,
             "holding_id": position["id"], "cash_id": cash["id"],
             "holding_name": position["name"], "cash_name": cash["name"],
-            "fill": {**fill, "account_id": account, "symbol": position["symbol"].strip().upper() or trade.symbol},
+            "fill": receipt_fill,
             "market_price": decimal_text(price), "before": before, "after": after,
         }
         if trade.dry_run:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import re
 import sqlite3
 from decimal import Decimal, localcontext
 from pathlib import Path
@@ -849,45 +848,13 @@ def portfolio_values(row: sqlite3.Row) -> tuple[Decimal, Decimal, Decimal]:
     return shares, total, amount
 
 
-def portfolio_name_parts(row: sqlite3.Row) -> tuple[str, str] | None:
-    """Split ACCOUNT-ASSET or BROKER-ACCOUNT-ASSET without changing stored names."""
-    name = row["name"].strip().upper()
-    if not re.fullmatch(r"(?:[A-Z0-9_]+-)+[A-Z0-9_]+(?:[.][A-Z0-9_]+)*", name):
-        return None
-    account, _, asset = name.rpartition("-")
-    kind = row["item_type"].lower()
-    if kind == "cash":
-        return (account, asset) if asset == "CASH" else None
-    if kind not in {"stock", "etf"}:
-        return None
-    # Fire names often omit the exchange (VFV vs VFV.TO). Match the longest
-    # ticker first so that e.g. KILO-B stays together as a single asset.
-    ticker = row["symbol"].strip().upper()
-    for suffix in (ticker, ticker.rpartition(".")[0]):
-        if name == suffix:
-            return None
-        if suffix and name.endswith("-" + suffix):
-            return name[:-(len(suffix) + 1)], suffix
-    return account, asset
-
-
-def portfolio_account(row: sqlite3.Row) -> str | None:
-    explicit = (row["account"] or "").strip()
-    parts = portfolio_name_parts(row)
-    named = parts[0] if parts else None
-    if named and explicit and explicit.upper() != named:
-        return None
-    return named or explicit or None
-
-
 def _portfolio_fields(row: sqlite3.Row) -> dict[str, Any]:
     shares, total, amount = portfolio_values(row)
     account = (row["account"] or "").strip()
     return {
         "holding_id": row["id"],
         "account": account,
-        # Keep account raw so that saving a quote does not freeze a derived ID.
-        "account_id": portfolio_account(row),
+        "account_id": account or None,
         "sharesExact": decimal_text(shares),
         "totalCost": decimal_text(total),
         "amountExact": decimal_text(amount),
