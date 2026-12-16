@@ -109,6 +109,15 @@ class PortfolioTests(unittest.TestCase):
         self.assertEqual(result["after"]["shares"], "15")
         self.assertEqual(result["after"]["total_cost"], "1713.400000000001")
 
+    def test_sale_preserves_recurring_average_across_receipts(self):
+        buy = self.book()
+        sell = self.book(side="SELL", quantity=2, net_amount=245,
+                         expected_revision="r2", idempotency_key="sell")
+        self.assertEqual(sell["after"]["average_cost"], buy["after"]["average_cost"])
+        self.assertEqual(Decimal(sell["after"]["total_cost"]).quantize(Decimal(".01")), Decimal("1372.29"))
+        next_buy = self.book(quantity=1, net_amount=100, expected_revision="r3", idempotency_key="next")
+        self.assertEqual(next_buy["before"], sell["after"])
+
     def test_partial_sale_liquidation_and_reopening(self):
         partial = self.book(side="SELL", quantity="2.125", average_price=140, net_amount="296.50")
         self.assertEqual(partial["after"], {

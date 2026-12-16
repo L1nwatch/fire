@@ -87,10 +87,13 @@ def _resolve_items(conn: sqlite3.Connection, trade: PortfolioTrade) -> tuple[sql
 
 
 def _balances(shares: Decimal, total: Decimal, cash: Decimal) -> dict[str, str]:
+    # Keep guard digits in the stored total. The per-unit value is for display
+    # and never feeds back into the calculation of the next fill.
+    with localcontext(prec=28):
+        average = total / shares if shares else Decimal(0)
     return {
         "shares": decimal_text(shares), "total_cost": decimal_text(total),
-        "average_cost": decimal_text(total / shares) if shares else "0",
-        "cash_balance": decimal_text(cash),
+        "average_cost": decimal_text(average), "cash_balance": decimal_text(cash),
     }
 
 
@@ -133,6 +136,8 @@ def record_portfolio_trade(
             balance += trade.net_amount
 
         after = _balances(shares, total, balance)
+        if trade.side == "SELL" and shares:
+            after["average_cost"] = before["average_cost"]
         result = {
             "dry_run": trade.dry_run, "replayed": False, "trade_id": None,
             "previous_revision": trade.expected_revision, "revision": trade.expected_revision,
